@@ -1,16 +1,17 @@
 # r630-fan-control
 
-![Version](https://img.shields.io/badge/version-1.0.3-blue)
+![Version](https://img.shields.io/badge/version-1.1.0-blue)
 
-Dynamic fan speed control for LCARS-01, a Dell R630 running Proxmox. Works around iDRAC pinning fans at an elevated baseline speed when it can't get thermal telemetry from a non-Dell NVMe adapter, while still protecting against overheating if load actually increases.
+Dynamic fan speed control for LCARS-01, a Dell R630 running Proxmox. Works around iDRAC pinning fans at an elevated baseline speed when it can't get thermal telemetry from a non-Dell NVMe adapter, while still protecting against overheating if load actually increases. It also watches an NVIDIA GPU if one is installed, so passively cooled cards are not left without airflow.
 
 ## What it does
 
 - Puts the BMC's fan control into manual mode at a quiet, fixed speed via IPMI raw commands
-- Polls CPU temperature on an interval
-- Reverts to iDRAC's automatic fan curve if CPU temp crosses a high-water threshold
+- Starts on automatic control and only goes quiet after temps have been read
+- Polls CPU temperature, and NVIDIA GPU temperature if a card is present, on an interval
+- Reverts to iDRAC's automatic fan curve if CPU or GPU temp crosses its high-water threshold
 - Resumes the quiet manual speed once temps have stayed low for a sustained period (avoids flapping)
-- Falls back to automatic control if it can't read temps, or if the service stops/crashes for any reason
+- Falls back to automatic control if it can't read temps (including a GPU that is installed but has no working driver), or if the service stops/crashes for any reason
 
 ## Files
 
@@ -21,6 +22,7 @@ Dynamic fan speed control for LCARS-01, a Dell R630 running Proxmox. Works aroun
 
 - `git` and `ipmitool` installed, with local IPMI access working (`ipmitool sdr type fan` should return sensor data)
 - Python 3
+- Optional: an NVIDIA GPU with its driver and `nvidia-smi`. Without a card, only CPU temps are used
 
 On a bare Proxmox host, `git` usually isn't installed yet:
 
@@ -96,5 +98,7 @@ Edit the constants at the top of `r630-fan-control.py` before installing (or aft
 | `MANUAL_SPEED_HEX` | Fan duty cycle when quiet (hex, `0x00`-`0x64` = 0-100%) |
 | `TEMP_HIGH_C` | CPU temp that triggers reverting to automatic |
 | `TEMP_RESUME_C` | CPU temp that must be sustained before resuming manual |
+| `GPU_TEMP_HIGH_C` | GPU temp that triggers reverting to automatic |
+| `GPU_TEMP_RESUME_C` | GPU temp that must be sustained before resuming manual |
 | `RESUME_SUSTAIN_POLLS` | Consecutive low readings required before resuming |
 | `POLL_INTERVAL_SEC` | How often to check temps |
