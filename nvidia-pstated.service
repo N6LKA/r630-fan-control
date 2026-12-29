@@ -1,0 +1,17 @@
+# nvidia-pstated v1.1.0 (https://github.com/sasha0552/nvidia-pstated)
+# Holds the Tesla T4 in low power while idle. Disable with: systemctl disable --now nvidia-pstated
+[Unit]
+Description=Lower NVIDIA GPU power state while idle
+After=nvidia-dev-nodes.service nvidia-persistenced.service
+Wants=nvidia-dev-nodes.service
+StartLimitIntervalSec=0
+
+[Service]
+ExecCondition=/bin/sh -c 'grep -qx 0x10de /sys/bus/pci/devices/*/vendor'
+ExecStart=/usr/local/bin/nvidia-pstated -tt 85
+DynamicUser=yes
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target

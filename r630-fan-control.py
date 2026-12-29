@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Dynamic fan control for LCARS-01 (Dell R630).
-Keeps fans at a quiet manual speed when temps are low, hands control
-back to iDRAC's automatic curve if CPU or GPU temps cross a safety threshold.
-If an NVIDIA GPU is installed but its temperature can't be read, fans stay
-on automatic.
+Holds fans at a quiet manual speed, raises it a few percent at a time when the
+CPU or an NVIDIA GPU warms up, and lowers it again as they cool. iDRAC's
+automatic curve is only used if temps reach the emergency limits or the CPU
+temperature can't be read.
 """
 
 import glob
@@ -14,13 +14,18 @@ import sys
 import syslog
 import time
 
-MANUAL_SPEED_HEX = "0x0a"   # fan duty cycle when quiet (hex, 0x00-0x64 = 0-100%)
-TEMP_HIGH_C = 65            # revert to automatic at/above this CPU temp
-TEMP_RESUME_C = 55          # must drop back below this before resuming manual
-GPU_TEMP_HIGH_C = 75        # revert to automatic at/above this GPU temp
-GPU_TEMP_RESUME_C = 65      # GPU must drop below this before resuming manual
-RESUME_SUSTAIN_POLLS = 5    # consecutive low readings required before resuming
-POLL_INTERVAL_SEC = 30
+MIN_SPEED = 10              # quiet fan duty cycle, percent
+MAX_SPEED = 60              # highest speed the script sets itself
+STEP_UP = 2                 # percent added per poll while warm
+STEP_UP_FAST = 10           # percent added per poll while hot
+STEP_DOWN = 2               # percent removed after each cool period
+COOL_POLLS = 3              # consecutive cool polls before stepping down
+POLL_INTERVAL_SEC = 10
+UNREADABLE_GPU_SPEED = 35   # card installed but temperature unavailable
+
+# (step down below, step up at, step up fast at, emergency: iDRAC automatic)
+CPU_LIMITS = (52, 60, 65, 70)
+GPU_LIMITS = (72, 76, 80, 85)
 
 CPU_TEMP_RE = re.compile(r"^Temp\s+\|\s+\w+\s+\|\s+ok\s+\|\s+[\d.]+\s+\|\s+(\d+)\s+degrees C", re.M)
 
@@ -29,9 +34,9 @@ def run_ipmi(args):
     return subprocess.run(["ipmitool"] + args, capture_output=True, text=True, timeout=10)
 
 
-def set_manual(speed_hex):
+def set_speed(percent):
     run_ipmi(["raw", "0x30", "0x30", "0x01", "0x00"])
-    run_ipmi(["raw", "0x30", "0x30", "0x02", "0xff", speed_hex])
+    run_ipmi(["raw", "0x30", "0x30", "0x02", "0xff", f"0x{percent:02x}"])
 
 
 def set_automatic():
@@ -68,43 +73,59 @@ def read_max_gpu_temp():
         return None
 
 
+def next_speed(speed, cool_polls, cpu, gpu):
+    """Return (speed, cool_polls) for one poll. gpu is None with no card."""
+    readings = [(cpu, CPU_LIMITS)] + ([(gpu, GPU_LIMITS)] if gpu is not None else [])
+    if any(t >= lim[2] for t, lim in readings):
+        return min(speed + STEP_UP_FAST, MAX_SPEED), 0
+    if any(t >= lim[1] for t, lim in readings):
+        return min(speed + STEP_UP, MAX_SPEED), 0
+    if all(t < lim[0] for t, lim in readings):
+        cool_polls += 1
+        if cool_polls >= COOL_POLLS:
+            return max(speed - STEP_DOWN, MIN_SPEED), 0
+        return speed, cool_polls
+    return speed, 0
+
+
 def main():
     syslog.openlog("r630-fan-control")
     # systemd stops us with SIGTERM; turn it into an exit so "finally" runs
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
 
-    # Start on automatic and only go quiet once the temps have been read
-    set_automatic()
-    manual_active, low_streak = False, RESUME_SUSTAIN_POLLS - 1
+    speed, cool_polls = MIN_SPEED, 0
+    applied = None          # last thing sent to iDRAC: a percent or "auto"
+    emergency = False
 
     try:
         while True:
-            temp = read_max_cpu_temp()
+            cpu = read_max_cpu_temp()
             has_gpu = gpu_present()
             gpu = read_max_gpu_temp() if has_gpu else None
-            readings = f"CPU {temp}C" + (f", GPU {gpu}C" if has_gpu else "")
+            readings = f"CPU {cpu}C" + (f", GPU {gpu}C" if has_gpu else "")
 
-            if temp is None or (has_gpu and gpu is None):
-                if manual_active or low_streak:
-                    syslog.syslog(syslog.LOG_WARNING, f"Could not read temps ({readings}) - automatic for safety")
-                set_automatic()
-                manual_active, low_streak = False, 0
+            if cpu is None:
+                target = "auto"
+            elif cpu >= CPU_LIMITS[3] or (gpu is not None and gpu >= GPU_LIMITS[3]):
+                emergency, target = True, "auto"
+            elif emergency and (cpu >= CPU_LIMITS[1] or (gpu is not None and gpu >= GPU_LIMITS[1])):
+                target = "auto"
+            else:
+                if emergency:
+                    emergency, speed, cool_polls = False, MAX_SPEED, 0
+                speed, cool_polls = next_speed(speed, cool_polls, cpu, gpu)
+                if has_gpu and gpu is None:
+                    speed = max(speed, UNREADABLE_GPU_SPEED)
+                target = speed
 
-            elif temp >= TEMP_HIGH_C or (has_gpu and gpu >= GPU_TEMP_HIGH_C):
-                if manual_active:
-                    syslog.syslog(syslog.LOG_WARNING, f"{readings} too hot - reverting to automatic")
+            if target != applied:
+                if target == "auto":
                     set_automatic()
-                manual_active, low_streak = False, 0
-
-            elif not manual_active:
-                if temp < TEMP_RESUME_C and (not has_gpu or gpu < GPU_TEMP_RESUME_C):
-                    low_streak += 1
-                    if low_streak >= RESUME_SUSTAIN_POLLS:
-                        syslog.syslog(f"{readings} stable - setting manual {MANUAL_SPEED_HEX}")
-                        set_manual(MANUAL_SPEED_HEX)
-                        manual_active, low_streak = True, 0
+                    syslog.syslog(syslog.LOG_WARNING, f"{readings} - iDRAC automatic")
                 else:
-                    low_streak = 0
+                    set_speed(target)
+                    syslog.syslog(f"{readings} - fans {target}%")
+                applied = target
 
             time.sleep(POLL_INTERVAL_SEC)
     finally:

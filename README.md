@@ -1,22 +1,24 @@
 # r630-fan-control
 
-![Version](https://img.shields.io/badge/version-1.1.0-blue)
+![Version](https://img.shields.io/badge/version-1.2.0-blue)
 
-Dynamic fan speed control for LCARS-01, a Dell R630 running Proxmox. Works around iDRAC pinning fans at an elevated baseline speed when it can't get thermal telemetry from a non-Dell NVMe adapter, while still protecting against overheating if load actually increases. It also watches an NVIDIA GPU if one is installed, so passively cooled cards are not left without airflow.
+Dynamic fan speed control for LCARS-01, a Dell R630 running Proxmox. Works around iDRAC pinning fans at an elevated baseline speed when it can't get thermal telemetry from a non-Dell NVMe adapter, while still protecting against overheating if load actually increases. It also watches an NVIDIA GPU if one is installed, and raises the fans gradually so passively cooled cards get airflow without the noise of iDRAC's automatic curve.
 
 ## What it does
 
-- Puts the BMC's fan control into manual mode at a quiet, fixed speed via IPMI raw commands
-- Starts on automatic control and only goes quiet after temps have been read
+- Puts the BMC's fan control into manual mode at a quiet speed via IPMI raw commands
 - Polls CPU temperature, and NVIDIA GPU temperature if a card is present, on an interval
-- Reverts to iDRAC's automatic fan curve if CPU or GPU temp crosses its high-water threshold
-- Resumes the quiet manual speed once temps have stayed low for a sustained period (avoids flapping)
-- Falls back to automatic control if it can't read temps (including a GPU that is installed but has no working driver), or if the service stops/crashes for any reason
+- Raises the fan speed a few percent at a time as temperatures climb, faster when they are high, up to a set maximum
+- Lowers it again in small steps after temperatures have stayed cool
+- Hands control to iDRAC's automatic curve only at the emergency limits, or if the CPU temperature can't be read
+- Holds a moderate fixed speed if a GPU is installed but its temperature can't be read
+- Returns the fans to automatic control if the service stops or crashes
 
 ## Files
 
 - `r630-fan-control.py` — the control script
 - `r630-fan-control.service` — systemd unit
+- `nvidia-pstated.service` — optional unit that lowers an NVIDIA card's idle power
 
 ## Requirements
 
@@ -91,14 +93,32 @@ systemctl restart r630-fan-control.service
 
 ## Tuning
 
-Edit the constants at the top of `r630-fan-control.py` before installing (or after, followed by a service restart):
+Edit the constants at the top of `r630-fan-control.py`, then restart the service:
 
 | Constant | Meaning |
 |---|---|
-| `MANUAL_SPEED_HEX` | Fan duty cycle when quiet (hex, `0x00`-`0x64` = 0-100%) |
-| `TEMP_HIGH_C` | CPU temp that triggers reverting to automatic |
-| `TEMP_RESUME_C` | CPU temp that must be sustained before resuming manual |
-| `GPU_TEMP_HIGH_C` | GPU temp that triggers reverting to automatic |
-| `GPU_TEMP_RESUME_C` | GPU temp that must be sustained before resuming manual |
-| `RESUME_SUSTAIN_POLLS` | Consecutive low readings required before resuming |
+| `MIN_SPEED` / `MAX_SPEED` | Quiet fan duty cycle, and the highest the script sets itself (percent) |
+| `STEP_UP` / `STEP_UP_FAST` | Percent added per poll when warm, and when hot |
+| `STEP_DOWN` | Percent removed after each cool period |
+| `COOL_POLLS` | Consecutive cool polls before stepping down |
+| `CPU_LIMITS` / `GPU_LIMITS` | Temperatures for: step down below, step up, step up fast, iDRAC automatic |
+| `UNREADABLE_GPU_SPEED` | Fan speed when a card is installed but can't be read |
 | `POLL_INTERVAL_SEC` | How often to check temps |
+
+## Optional: lower GPU idle power
+
+A data center card can stay in its full-power state while a process keeps a model loaded, even when idle. That heat is what the fans have to remove. [nvidia-pstated](https://github.com/sasha0552/nvidia-pstated) drops the card to a low-power state while idle and raises it when work arrives.
+
+It is a third-party program, not part of this repo and not from NVIDIA or Proxmox. Check its README for supported cards, and test it on your own hardware first. It runs on the host, not in a container, and needs the `libnvidia-api1` package (match your driver version).
+
+Download the release binary to `/usr/local/bin/nvidia-pstated`, make it executable, then:
+
+```bash
+cp /opt/r630-fan-control/nvidia-pstated.service /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable --now nvidia-pstated.service
+```
+
+The unit sets `-tt 85`, the temperature above which the tool forces low power. Set it to suit your card. Recheck after driver upgrades.
+
+To undo: `systemctl disable --now nvidia-pstated.service`.
